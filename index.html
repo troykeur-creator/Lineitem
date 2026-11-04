@@ -188,7 +188,7 @@
 <div id="root"></div>
 <script type="text/babel" data-presets="react">
 const {useState,useEffect,useMemo,useRef,useCallback} = React;
-const TALLY_BUILD='2026.08.09-aq';  // bump on each deploy so you can confirm the new code loaded
+const TALLY_BUILD='2026.11.03-ar';  // bump on each deploy so you can confirm the new code loaded
 
 /* ---------- storage: IndexedDB primary · localStorage fallback · memory last resort ----------
    WHY IndexedDB: localStorage gives this ENTIRE GitHub Pages origin ~5MB, SHARED across every
@@ -2085,6 +2085,7 @@ function ImportFlow({cats,txs,onCommit,onClose,toast}){
   const [pickIdx,setPickIdx]=useState(null);
   const [prog,setProg]=useState({cur:0,total:0});
   const fileRef=useRef();
+  const cardRef=useRef([]); // card statements detected in this batch: [{issuer,last4,start,end}]
   const catById=id=>cats.find(c=>c.id===id)||cats[0];
 
   // dedupe parsed rows against import history + within this batch + already-logged txs
@@ -2182,7 +2183,7 @@ function ImportFlow({cats,txs,onCommit,onClose,toast}){
     const extNote=extAccts.length
       ? '\n\nIMPORTANT — EXTERNAL INCOME ACCOUNTS: The user receives real income via transfers from these specific outside accounts (someone paying them). ALWAYS INCLUDE these as income, even though they say "transfer" — they are NOT internal moves:\n'+extAccts.map(a=>'- "transfer from ...'+String(a.digits||a).replace(/\D/g,'')+'" → income, merchant "'+(a.label||('Transfer from '+a.digits))+'"').join('\n')
       : '';
-    return `You are reading a Bank of America statement for a personal budget app. It is either a DEPOSIT account (checking/savings) or a CREDIT CARD statement — detect which from the layout.
+    return `You are reading a bank or credit card statement for a personal budget app — a Bank of America DEPOSIT account (checking/savings), a Bank of America CREDIT CARD, or a CAPITAL ONE credit card. Detect which from the layout.
 
 CATEGORIES (use exact ids):
 ${cats.map(c=>c.id+' = '+c.name).join('\n')}
@@ -2203,6 +2204,13 @@ IF IT IS A CREDIT CARD STATEMENT:
 Extract ONLY the "Purchases and Adjustments" section as EXPENSES.
 EXCLUDE: "Payments and Other Credits", "Interest Charged", fees, cash back redemptions, and "BAL ADJ" lines.
 Card dates show MM/DD without a year — resolve the year from the statement period; use the TRANSACTION date (left column).
+
+IF IT IS A CAPITAL ONE CREDIT CARD STATEMENT (Quicksilver, Venture, Savor, etc. — "Capital One" logo, "Payments, Credits and Adjustments" section):
+Extract ONLY the rows under the "Transactions" heading (e.g. "TROY KEUR #3292: Transactions") as EXPENSES.
+EXCLUDE: everything in "Payments, Credits and Adjustments" that is a payment ("CAPITAL ONE MOBILE PYMT", "CAPITAL ONE AUTOPAY PYMT"), the "Fees" and "Interest Charged" sections, "Totals Year-to-Date", the Account Summary, Rewards, and section total lines.
+A MERCHANT credit/refund in "Payments, Credits and Adjustments" (a store name, not a payment) is type "income" with the merchant's name.
+Each row has TWO dates (Trans Date, Post Date) like "Sep 25 Sep 26" — use the FIRST (Trans Date). Dates have NO year: take it from the billing cycle line (e.g. "Sep 23, 2026 - Oct 23, 2026"). If the cycle spans New Year (e.g. "Dec 23, 2026 - Jan 22, 2027"), December dates use the first year and January dates the second.
+Capital One merchant cleanup: "PAYPAL *ZENNIOPTICL" → "Zenni Optical", "SPI*DIRECTV SERVICE" → "DirecTV", "SXM*SIRIUSXM.COM/ACCT" → "SiriusXM", "PT *NORTHSIDE HOSPITAL" → "Northside Hospital", "PP*BHN*GIFTCARDS.COM" → "GiftCards.com", "PAYPAL *TICKETMASTE" → "Ticketmaster" — strip PAYPAL/PP*/SPI*/SXM*/PT* prefixes, phone numbers, and state codes.
 
 If a statement has nothing qualifying (e.g. a savings account with only transfers), return {"rows":[]}.
 
@@ -2286,6 +2294,61 @@ Be exhaustive. Respond ONLY with JSON:
     return {rows:kept,notes};
   }
 
+  /* ---------- Capital One card statements ----------
+     Capital One prints dates as "Sep 25" (no year), has separate Trans/Post date columns,
+     and lists its own payments ("CAPITAL ONE MOBILE PYMT") in a section the import must skip.
+     Detection + year repair are deterministic so they never depend on the model. */
+  const MONTHS={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+  const isoOf=(y,m,d)=>y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+  function detectCardStatement(text){
+    if(!text||!/capital\s*one/i.test(text))return null;
+    if(!/payments,\s*credits\s*and\s*adjustments/i.test(text)&&!/quicksilver|venture|savor/i.test(text))return null;
+    const p=text.match(/([A-Z][a-z]{2})[a-z]*\.?\s+(\d{1,2}),\s*(\d{4})\s*[-–]\s*([A-Z][a-z]{2})[a-z]*\.?\s+(\d{1,2}),\s*(\d{4})/);
+    if(!p)return null;
+    const m1=MONTHS[p[1].toLowerCase()], m2=MONTHS[p[4].toLowerCase()];
+    if(!m1||!m2)return null;
+    const l4=text.match(/ending in\s*(\d{4})/i);
+    return {issuer:'capital one',last4:l4?l4[1]:'',start:isoOf(p[3],m1,+p[2]),end:isoOf(p[6],m2,+p[5])};
+  }
+  // Year repair: card dates carry no year, so a Dec–Jan cycle is easy to mis-year. Any row
+  // that falls outside the billing period (with slack) is shifted ±1 year if that lands it in.
+  function fixCardYears(rows,stmt){
+    const lo=new Date(stmt.start).getTime()-40*86400000, hi=new Date(stmt.end).getTime()+5*86400000;
+    const inRange=d=>{const x=new Date(d).getTime();return x>=lo&&x<=hi;};
+    return rows.map(r=>{
+      if(!r.date||inRange(r.date))return r;
+      for(const dy of [-1,1]){
+        const alt=(+r.date.slice(0,4)+dy)+r.date.slice(4);
+        if(inRange(alt))return {...r,date:alt};
+      }
+      return r;
+    });
+  }
+  // Once a card's own statements are being imported, the bank-side payment TO that card is
+  // no longer spending — the purchases arrive from the card statement. Counting both would
+  // double every dollar. Payments are dropped from the day the earliest imported statement
+  // CLOSED: payments before then paid for purchases Tally never saw, so they stay as the proxy.
+  const isCardPayment=(r,issuer)=>{
+    const s=((r.desc||'')+' '+(r.merchant||'')).toLowerCase();
+    return s.includes(issuer)&&/\b(pmt|pymt|payment|autopay)\b/.test(s);
+  };
+  function dropTrackedCardPayments(rows,cards){
+    const notes=[];
+    const since={};
+    cards.forEach(c=>{ if(c&&c.issuer){ const d=c.since||c.end; if(!since[c.issuer]||d<since[c.issuer])since[c.issuer]=d; } });
+    const out=rows.filter(r=>{
+      if(r.type==='income')return true;
+      for(const iss in since){
+        if(isCardPayment(r,iss)&&r.date>since[iss]){
+          notes.push('Skipped a '+fmt$(r.amount)+' payment to Capital One on '+r.date+' — those purchases come from the card statement itself (no double-counting).');
+          return false;
+        }
+      }
+      return true;
+    });
+    return {rows:out,notes};
+  }
+
   function rowsFromJson(j){
     const merchants=store.get('li_merchants',[]);
     // Prefer the MOST SPECIFIC rule: sort by match length descending so a longer, more
@@ -2330,12 +2393,12 @@ Be exhaustive. Respond ONLY with JSON:
   function countCandidateLines(text){
     let n=0;
     for(const line of text.split(/\n/)){
-      if(!(/(\d{1,2}\/\d{1,2}|\d{4}-\d{2}-\d{2})/.test(line) && /\d[\d,]*\.\d{2}/.test(line))) continue;
+      if(!(/(\d{1,2}\/\d{1,2}|\d{4}-\d{2}-\d{2}|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}\b)/i.test(line) && /\d[\d,]*\.\d{2}/.test(line))) continue;
       const l=line.toLowerCase();
       // Exclude lines that are NOT importable spending, so the count reflects only real
       // candidate transactions. Without this, credit-card statements over-count (payments,
       // $0.00 interest rows, rewards, balance summaries) and falsely warn of missed rows.
-      if(/payment from|payment - thank|autopay|online payment|mobile payment|payment received/.test(l)) continue; // card payments (not spending)
+      if(/payment from|payment - thank|autopay|online payment|mobile payment|mobile pymt|payment received|payment due|minimum payment|\bpayments\s*-\s*\$/.test(l)) continue; // card payments (not spending)
       if(/interest charged|interest charge|finance charge|total interest/.test(l)) continue;                       // interest rows (often $0.00)
       if(/\b0\.00\b/.test(line) && !/\d[\d,]*\.\d{2}.*\d[\d,]*\.\d{2}/.test(line)) continue;                        // pure $0.00 lines
       if(/cash back|reward|bonus earned|available\b|credit line|credit available|previous balance|new balance|minimum payment|balance total|balance subject|amount enclosed|days in billing/.test(l)) continue; // summary/rewards
@@ -2357,7 +2420,16 @@ Be exhaustive. Respond ONLY with JSON:
       const swept=sweepExternalIncome(text.slice(0,90000),rowsFromJson(parseJSONLoose(resp)));
       const netted=netPassThroughs(text.slice(0,90000),swept);
       if(netted.notes.length)setWarn(w=>[...w,...netted.notes]);
-      const rows=netted.rows;
+      let rows=netted.rows;
+      const card=detectCardStatement(text);
+      if(card){
+        cardRef.current.push(card);
+        rows=fixCardYears(rows,card);
+        // Bank-side Capital One payments ALREADY in the ledger that overlap this card's
+        // imported period would now double-count. Never auto-delete — flag them.
+        const dupPay=txs.filter(t=>t.type!=='income'&&t.date>card.end&&isCardPayment({desc:t.merchant,merchant:(t.items||[]).map(i=>i.name).join(' ')},'capital one'));
+        if(dupPay.length)setWarn(w=>[...w,'Your ledger already has '+dupPay.length+' Capital One payment'+(dupPay.length>1?'s':'')+' from bank statements dated after '+card.end+'. Now that this card’s purchases are imported directly, delete those payment rows in the Ledger to avoid double-counting.']);
+      }
       // Reconciliation: if far fewer rows came back than candidate lines, flag possible truncation.
       const candidates=countCandidateLines(text.slice(0,90000));
       if(candidates>0 && rows.length>0 && rows.length < candidates*0.55){
@@ -2402,6 +2474,7 @@ Respond ONLY with JSON: {"rows":[{"i":0,"merchant":"...","category":"id"}]}`}],2
     const files=Array.from(fileList||[]);
     if(!files.length)return;
     setErr('');setWarn([]);setStage('working');setProg({cur:0,total:files.length});
+    cardRef.current=[];
     try{
       let all=[];
       for(let i=0;i<files.length;i++){
@@ -2413,6 +2486,11 @@ Respond ONLY with JSON: {"rows":[{"i":0,"merchant":"...","category":"id"}]}`}],2
           all=all.concat(await csvToRows(await f.text()));
         }
       }
+      // Apply card-payment exclusion across the WHOLE batch (a bank statement may be read
+      // before the card statement in the same pick), using both saved and just-detected cards.
+      const dropped=dropTrackedCardPayments(all,[...store.get('li_card_issuers',[]),...cardRef.current]);
+      if(dropped.notes.length)setWarn(w=>[...w,...dropped.notes]);
+      all=dropped.rows;
       finish(all);
     }catch(e){setErr(e.message);setStage('input')}
     finally{if(fileRef.current)fileRef.current.value=''}
@@ -2441,6 +2519,15 @@ Respond ONLY with JSON: {"rows":[{"i":0,"merchant":"...","category":"id"}]}`}],2
       if(i>=0)merchants[i]={match:m,catId:r.catId}; else merchants.push({match:m,catId:r.catId});
     });
     store.set('li_merchants',merchants.slice(-400));
+    if(cardRef.current.length){
+      const reg=store.get('li_card_issuers',[]).slice();
+      cardRef.current.forEach(c=>{
+        const i=reg.findIndex(x=>x.issuer===c.issuer&&x.last4===c.last4);
+        if(i<0)reg.push({issuer:c.issuer,last4:c.last4,since:c.end});
+        else if(c.end<reg[i].since)reg[i]={...reg[i],since:c.end};
+      });
+      store.set('li_card_issuers',reg);
+    }
     onCommit(inc.map(r=>({id:uid(),date:r.date,merchant:r.merchant,source:'import',
       type:r.type||'expense',
       items:[{name:r.merchant,price:r.amount,catId:r.catId||'other'}]})));
@@ -2452,7 +2539,7 @@ Respond ONLY with JSON: {"rows":[{"i":0,"merchant":"...","category":"id"}]}`}],2
     {stage==='input'&&<div>
       <h3>Monthly statement drop</h3>
       <p className="dimt" style={{fontSize:13.5,lineHeight:1.55,marginBottom:14}}>
-        When your eStatements arrive, download all of them and select them <b>together</b> — checking, savings, and both credit cards in one pick. Each gets read in turn: card purchases come from the card statements, payments to your own BofA cards and account-to-account transfers are skipped (no double-counting), and anything already imported or scanned as a receipt is caught as a duplicate.</p>
+        When your eStatements arrive, download all of them and select them <b>together</b> — checking, savings, your BofA cards, and your Capital One card in one pick. Each gets read in turn: card purchases come from the card statements, payments to cards you import and account-to-account transfers are skipped (no double-counting), and anything already imported or scanned as a receipt is caught as a duplicate.</p>
       {err&&<p className="neg" style={{fontSize:13,fontWeight:600,marginBottom:12}}>{err}</p>}
       <button className="btn" onClick={()=>fileRef.current.click()}>📄 Select statement PDFs</button>
       <input ref={fileRef} type="file" multiple accept=".pdf,application/pdf,.csv,text/csv" style={{display:'none'}}
