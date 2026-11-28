@@ -188,7 +188,7 @@
 <div id="root"></div>
 <script type="text/babel" data-presets="react">
 const {useState,useEffect,useMemo,useRef,useCallback} = React;
-const TALLY_BUILD='2026.11.03-ar';  // bump on each deploy so you can confirm the new code loaded
+const TALLY_BUILD='2026.11.28-as';  // bump on each deploy so you can confirm the new code loaded
 
 /* ---------- storage: IndexedDB primary · localStorage fallback · memory last resort ----------
    WHY IndexedDB: localStorage gives this ENTIRE GitHub Pages origin ~5MB, SHARED across every
@@ -1260,13 +1260,19 @@ function Dashboard({cats,setCats,txs,setTxs,month,setMonth,go,goLedger,learn,toa
         .filter(x=>x.it.catId===drill)
         .sort((a,b)=>b.tx.date<a.tx.date?-1:b.tx.date>a.tx.date?1:0);
       const sum=entries.reduce((a,x)=>a+x.it.price,0);
-      const p=c.budget>0?sum/c.budget:0;
+      const annual=c.period==='annual';
+      // Annual budgets are judged against spending so far THIS YEAR, not one month.
+      const ytd=annual?txs.filter(t=>t.date&&t.date.slice(0,4)===month.slice(0,4)&&t.date.slice(0,7)<=month)
+        .reduce((a,t)=>a+t.items.filter(i=>i.catId===drill).reduce((s,i)=>s+i.price,0),0):0;
+      const p=c.budget>0?(annual?ytd:sum)/c.budget:0;
       return <Sheet onClose={()=>setDrill(null)}>
         <div style={{display:'flex',alignItems:'center',gap:11,marginBottom:4}}>
           <div className="cat-dot" style={{background:c.color+'26',width:40,height:40,fontSize:20}}>{c.emoji}</div>
           <div style={{flex:1}}>
             <h3 style={{margin:0}}>{c.name}</h3>
-            <div className="mono dimt" style={{fontSize:11.5}}>{monthLabel(month)} · <span style={{color:p>1?'var(--red)':'var(--text)'}}>{fmt$(sum)}</span> of {fmt$(+c.budget||0)}</div>
+            {annual
+              ?<div className="mono dimt" style={{fontSize:11.5}}>{fmt$(sum)} in {monthLabel(month)} · <span style={{color:p>1?'var(--red)':'var(--text)'}}>{fmt$(ytd)}</span> of {fmt$(+c.budget||0)} for {month.slice(0,4)}</div>
+              :<div className="mono dimt" style={{fontSize:11.5}}>{monthLabel(month)} · <span style={{color:p>1?'var(--red)':'var(--text)'}}>{fmt$(sum)}</span> of {fmt$(+c.budget||0)}</div>}
           </div>
           <button className="chip" onClick={()=>setEditing({...c})}>Edit</button>
         </div>
@@ -3193,7 +3199,7 @@ render();
     <div className="card" style={{padding:'6px 14px'}}>
       {cats.map(c=><div className="cat-row" key={c.id}>
         <div className="cat-dot" style={{background:c.color+'26'}}>{c.emoji}</div>
-        <div className="cat-mid"><div className="cat-name"><span>{c.name}</span><span className="nums">{fmt$(+c.budget||0)}/mo</span></div></div>
+        <div className="cat-mid"><div className="cat-name"><span>{c.name}</span><span className="nums">{fmt$(+c.budget||0)}{c.period==='annual'?'/yr':'/mo'}</span></div>{c.period==='annual'&&<div className="faintt mono" style={{fontSize:10.5,textAlign:'right'}}>≈{fmt$((+c.budget||0)/12)}/mo</div>}</div>
         <button className="chip" onClick={()=>setEditCat({...c})}>Edit</button>
       </div>)}
       <button className="btn ghost sm" style={{margin:'12px auto',display:'block'}}
